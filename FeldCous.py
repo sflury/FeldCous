@@ -2,14 +2,18 @@
 Stats functions for use in analysis of faint signals in the low-count regime
 
 Dependencies:
-    numpy 1.17.3
-    scipy 1.3.1
+    numpy >= 1.17
+    scipy >= 1.3
 
 Sophia Flury 2021.02.20
+Sophia Flury + Claude Opus v5.5 2026.12.16
 '''
-from numpy import arange,argsort,array,concatenate,cumsum,diff,exp,interp,isfinite,log,sqrt,sum,where,zeros
-from numpy.random import poisson,rand,randn,seed
-from scipy.special import erf,ndtri,gammaincc,gammaln,iv
+import warnings
+from numpy import (arange,argsort,array,asarray,atleast_1d,concatenate,cumsum,
+                   diff,exp,floor,interp,isfinite,log,maximum,minimum,round as
+                   npround,sqrt,take_along_axis,where,zeros)
+from numpy.random import poisson,rand
+from scipy.special import erf,ndtri,gammainc,gammaincc,gammaln,ive,xlogy
 
 def calc_source(gross,bkg,p_det=0.1587,sigma=1.):
     '''
@@ -18,41 +22,46 @@ def calc_source(gross,bkg,p_det=0.1587,sigma=1.):
 
     Purpose:
         calculate the confidence intervals on a Poisson source with background
-        using Feldman & Cousins if gross > background, bootstrapping if gross <
-        background, or sqrt(gross+background) if source gross-background > 100.
+        using Feldman & Cousins if the source is detected, the Poisson CDF of
+        the background if it is not, or the Skellam CDF (gross and background
+        both Poisson) if gross - bkg > 256. Non-integer gross counts are
+        floored for a conservative estimate.
 
     Arguments:
         :gross (*float*): gross measured counts
-        :bkg (*float*): estiamted background counts
-        :bkg_err (*float*): uncertainty in background counts
+        :bkg (*float*): estimated background counts
 
     Keyword Arguments:
         :p_det (*float*): threshold probability for detection. Default is 0.1587.
+        :sigma (*float*): width of the confidence interval in units of normal
+                            standard deviations. Default is 1 (68.27%).
 
     Returns:
         :src (*float*): source counts
-        :src_lower (*float*): 15.87th percentile error on source counts
-        :src_upper (*float*): 84.13th percentile error on source counts
+        :src_lower (*float*): lower error on source counts (positive)
+        :src_upper (*float*): upper error on source counts (positive)
 
     '''
-    # +/- 1 sigma quantiles
-    quant = 0.5*(1+erf(array([-1,1])/sqrt(2)))
+    # conservative: integer counts only
+    gross = gross//1
+    # +/- sigma quantiles
+    quant = 0.5*(1+erf(array([-sigma,sigma])/sqrt(2)))
     # frequentist: source = gross - bkg
     src = max([gross - bkg,0])
-    # if large number of gross counts, solution converges on sqrt(gross)
-    if gross > 256:
-        err_lo,err_hi = poiss_conf_lim(gross,quant)
-        src_err_lower = err_lo-bkg
-        src_err_upper = err_hi-bkg
+    # bright source: difference of Poisson variates (includes background noise)
+    if gross-bkg > 256:
+        err_lo,err_hi = skellam_conf_lim(gross,bkg,quant)
+        src_err_lower = src-err_lo
+        src_err_upper = err_hi-src
     # Feldman Cousins method if detected
     elif calc_det_prob(gross,bkg)[0] < p_det:
         err_lo,err_hi = feldman_cousins(gross,bkg,quant[1]-quant[0])
         src_err_lower = src-max([err_lo[0],0])
         src_err_upper = err_hi[0]-src
-    # bootstrap method for negative counts
+    # background CDF for non-detections
     elif bkg > 0:
         err_lo,err_hi = poiss_conf_lim(bkg,quant)
-        src_err_lower = err_lo-bkg
+        src_err_lower = bkg-err_lo
         src_err_upper = err_hi-bkg
     # failsafe
     else:
@@ -66,12 +75,14 @@ def calc_conf(gross,bkg,p_conf,p_det=0.1587):
 
     Purpose:
         Calculate the confidence intervals on a Poisson source with background
-        using Feldman & Cousins if gross > background, bootstrapping if gross <
-        background, or sqrt(gross+background) if source gross > 256.
+        using Feldman & Cousins if detected, the background Poisson CDF if not,
+        or the Skellam CDF (gross and background both Poisson) if
+        gross - bkg > 256. Non-integer gross counts are floored for a
+        conservative estimate.
 
     Arguments:
         :gross (*float*): gross measured counts
-        :bkg (*float*): estiamted background counts
+        :bkg (*float*): estimated background counts
         :p_conf (*float*): probability intervals of the desired confidence intervals
                                 (e.g., 0.68 for 1-sigma confidence interval)
     Keyword Arguments:
@@ -82,11 +93,12 @@ def calc_conf(gross,bkg,p_conf,p_det=0.1587):
         :conf_upper (*ndarray*): upper confidences on source counts
 
     '''
-    # note actual quantiles are
-    # if large gross counts, everything is just Poisson
+    gross = gross//1
+    p_conf = atleast_1d(asarray(p_conf,dtype=float))
+    # if large source counts, difference of Poisson (Skellam) variates
     if gross-bkg > 256:
-        conf_lower = poiss_conf_lim(gross,0.5-0.5*p_conf)-bkg
-        conf_upper = poiss_conf_lim(gross,0.5+0.5*p_conf)-bkg
+        conf_lower = skellam_conf_lim(gross,bkg,0.5-0.5*p_conf)
+        conf_upper = skellam_conf_lim(gross,bkg,0.5+0.5*p_conf)
     # Feldman Cousins method for small counts
     elif calc_det_prob(gross,bkg)[0] < p_det :
         conf_lower,conf_upper = feldman_cousins(gross,bkg,p_conf)
@@ -107,18 +119,14 @@ def poiss_conf_lim(mu,p_conf):
 
     Arguments:
         :mu (*float*): known/measured counts
-        :p_conf (*float* or *ndarray*): probability intervals of the desired
-                                    confidence intervals
+        :p_conf (*float* or *ndarray*): quantile(s) of the Poisson CDF
 
     Returns:
-        :conf_lower (*ndarray*): lower confidence intervals
-        :conf_upper (*ndarray*): upper confidence intervals
+        :conf (*ndarray*): counts at the requested quantiles
     '''
-    # check dtype on bkg
-    if not hasattr(p_conf,'__len__'):
-        p_conf = array([p_conf])
-    # Poisson CDF
-    k = arange(0,mu+5*sqrt(mu),1)
+    p_conf = atleast_1d(asarray(p_conf,dtype=float))
+    # Poisson CDF over a range wide enough to reach ~1 (also for mu ~ 0)
+    k = arange(0,mu+10*sqrt(mu)+10,1)
     cdf = gammaincc(k+1,mu)
     # confidences from quantiles
     return interp(p_conf,cdf,k)
@@ -130,22 +138,25 @@ def skellam_conf_lim(mu1,mu2,p_conf):
 
     Purpose:
         Compute confidence limits on a measured/known difference of Poisson variates
-        for given quantiles assuming.
+        for given quantiles.
 
     Arguments:
         :mu1 (*float*): known/measured counts 1 (gross signal)
-        :mu1 (*float*): known/measured counts 2 (background)
-        :p_conf (*float* or *ndarray*): probability intervals of the desired
-                                    confidence intervals
+        :mu2 (*float*): known/measured counts 2 (background)
+        :p_conf (*float* or *ndarray*): quantile(s) of the Skellam CDF
 
     Returns:
-        :conf_lower (*ndarray*): lower confidence intervals
-        :conf_upper (*ndarray*): upper confidence intervals
+        :conf (*ndarray*): count differences at the requested quantiles
     '''
-    # Skellam CDF
-    nmax = max([mu1,mu2])
-    n = arange(0,nmax+5*sqrt(nmax),1)
-    cdf = [skellam_cdf(k,mu1,mu2) for k in n]
+    p_conf = atleast_1d(asarray(p_conf,dtype=float))
+    # degenerate cases: a single Poisson variate
+    if mu2 <= 0:
+        return poiss_conf_lim(mu1,p_conf)
+    if mu1 <= 0:
+        return -poiss_conf_lim(mu2,1-p_conf)
+    # Skellam CDF over both tails (the difference can be negative)
+    n = arange(floor(-(mu2+10*sqrt(mu2)+10)),mu1+10*sqrt(mu1)+10,1)
+    cdf = cumsum(skellam_pmf(n,mu1,mu2))
     # confidences from quantiles
     return interp(p_conf,cdf,n)
 
@@ -163,26 +174,26 @@ def calc_det_prob(sig,bkg):
         :bkg (*float*): background counts
 
     Returns:
-        :p_nb (*float*): probability that the signal is sampled from
-                            the background
-        :signif (*float*): normal significance corresponding to P(>N|B)
+        :p_nb (*float*): probability P(>=N|B) that the background alone
+                            produces at least the measured counts
+        :signif (*float*): normal significance corresponding to P(>=N|B)
                              assuming a normal distribution
+
+    Non-integer counts are floored for a conservative estimate.
     '''
-    # compute the Poisson CDF for signal given background
-    # recalling the CDF = sum_(k=0)^n mu^k * exp(-mu) / Gamma(k+1) = Q(k+1,mu)
-    # where Q is the regularized incomplete Gamma function
-    p_nb = gammaincc(sig+1,bkg)
-    # if greater than 1 due to machine precision issues, set to 1
-    if p_nb > 1.:
-        p_nb = 1.
-    # significance is probit(p)
-    signif = ndtri(p_nb)
-    if not isfinite(signif) and p_nb > 0.99:
-        signif = 8.21
+    # conservative: integer counts only
+    sig = sig//1
+    # zero counts are never a detection
+    if sig <= 0:
+        return 1.,0.
+    # P(>=N|B) = 1 - CDF(N-1) = 1 - Q(N,B) = P(N,B), computed directly as the
+    # regularized lower incomplete Gamma function to avoid round-off in 1-CDF
+    p_nb = float(gammainc(sig,bkg))
+    # significance is probit(1-p) = -probit(p); inf if p underflows to 0
+    signif = float(-ndtri(p_nb))
     if signif < 0:
         signif = 0.
-    # probability of sampling from background is 1-detection prob
-    return 1.-p_nb,signif
+    return p_nb,signif
 
 def poisson_pmf(n,mu):
     '''
@@ -197,10 +208,10 @@ def poisson_pmf(n,mu):
         :mu (*float*): mean counts of distribution
 
     Returns:
-        :cdf (*float*): Poisson probability mass function at n
+        :pmf (*float*): Poisson probability mass function at n
     '''
     # compute the Poisson probability, recalling x!=gamma(x+1)
-    return exp( n*log(mu) - (mu + gammaln(n+1)) )
+    return exp( xlogy(n,mu) - (mu + gammaln(n+1)) )
 
 def skellam_pmf(n,mu1,mu2):
     '''
@@ -212,17 +223,33 @@ def skellam_pmf(n,mu1,mu2):
         given means mu1 and mu2 for two Poisson distributions.
 
     Arguments:
-        :n (*float*): number of counts
+        :n (*float* or *ndarray*): difference in counts
         :mu1 (*float*): mean counts of distribution 1
-        :mu2 (*float*): mean counts of distribution 3
+        :mu2 (*float*): mean counts of distribution 2
 
     Returns:
         :pmf (*float*): Skellam probability mass function n ~ mu1 - mu2
     '''
-    # compute Skellam probability (difference of two Poisson variates)
-    return exp(-(mu1+mu2))*(mu1/mu2)**(n/2)*iv(n,2*sqrt(mu1*mu2))
+    n = asarray(n,dtype=float)
+    # exp(-(mu1+mu2)) I_n(x) = exp(-(sqrt(mu1)-sqrt(mu2))^2) ive_n(x),
+    # evaluated in log space so large mu or |n| neither overflow nor give nan
+    with warnings.catch_warnings():
+        warnings.simplefilter('ignore',RuntimeWarning)
+        lnp = -(sqrt(mu1)-sqrt(mu2))**2 + 0.5*n*log(mu1/mu2) \
+              + log(ive(abs(n),2*sqrt(mu1*mu2)))
+    return exp(lnp)
+
 def skellam_cdf(n,mu1,mu2):
-    return sum([skellam_pmf(float(k),mu1,mu2) for k in range(int(n))])
+    '''
+    Name:
+        skellam_cdf
+
+    Purpose:
+        Cumulative Skellam probability P(K <= n) for K = N1 - N2.
+    '''
+    kmin = floor(-(mu2+10*sqrt(mu2)+10))
+    k = arange(kmin,floor(n)+1,1)
+    return float(skellam_pmf(k,mu1,mu2).sum())
 
 def sample_source(gross,bkg,p_conf,n_samp=int(100000),p_det=0.1587):
     '''
@@ -251,49 +278,37 @@ def sample_source(gross,bkg,p_conf,n_samp=int(100000),p_det=0.1587):
         :samples (*ndarray*): 1xn_samp array of samples of the likelihood
                                 distribution for source = gross - background
     '''
-    # get confidence intervals
-    conf_lower,conf_upper = calc_conf(gross,bkg,p_conf,p_det=p_det)
-    # quantiles corresponding to probability intervals
-    quants = concatenate([0.5-0.5*p_conf[::-1],[0.5],0.5+0.5*p_conf])
-    # get standard deviations of confidence intervals
-    sig = ndtri(quants)
-    ## log likelihoods
-    ll = -0.5*sig**2
-    # if source is strongly detected
+    # conservative: integer counts only
+    gross = gross//1
+    p_conf = atleast_1d(asarray(p_conf,dtype=float))
+    # if source is strongly detected: difference of Poisson (Skellam) variates
     if gross-bkg > 256:
-        # merge confidence intervals
-        #gconf = poiss_conf_lim(gross,quants)
-        #bconf = poiss_conf_lim(bkg,quants)
-        # sample deviates from likelihood distribution using inverse transform
-        #samples = invtrans_interp(gconf,ll,n_samp=n_samp) - \
-        #            invtrans_interp(bconf,ll,n_samp=n_samp)
-        #samples = invtrans_interp(conf,ll,n_samp=n_samp)
         gross_samp = poisson(gross,n_samp).astype('float64')
         bkg_samp = poisson(bkg,n_samp).astype('float64')
         samples = gross_samp - bkg_samp
-    # if source is detected, include in distribution
+    # if source is detected, sample the Feldman & Cousins intervals
     elif calc_det_prob(gross,bkg)[0] < p_det :
+        # quantiles corresponding to probability intervals
+        quants = concatenate([0.5-0.5*p_conf[::-1],[0.5],0.5+0.5*p_conf])
+        # log likelihoods at the corresponding normal deviates
+        ll = -0.5*ndtri(quants)**2
         # Feldman & Cousins confidence intervals
         conf_lower,conf_upper = feldman_cousins(gross,bkg,p_conf)
         # merge confidence intervals
         conf = concatenate([conf_lower[::-1],[gross-bkg],conf_upper])
-        cdf = cumtrapz(conf,exp(ll))
         ## clip out extra zeros and bad upper limits (max machine precision)
-        i_min = int(0)
-        if len(where(conf<=0.01)[0])>0:
-            i_min = int(where(conf<=0.01)[0][-1])
+        i_min = 0
+        low = where(conf<=0.01)[0]
+        if len(low)>0:
+            i_min = int(low[-1])
         clip = [i for i in range(i_min,len(conf)) if conf[i] < 2**50]
-        sig,conf,ll = sig[clip],conf[clip],ll[clip]
+        conf,ll = conf[clip],ll[clip]
         # sample deviates from likelihood distribution using inverse transform
         samples = invtrans_interp(conf,ll,n_samp=n_samp)
     # otherwise, sample background
     else:
-        # merge confidence intervals
-        #conf = poiss_conf_lim(bkg,quants)-bkg
-        # sample deviates from likelihood distribution using inverse transform
-        #samples = invtrans_interp(conf,ll,n_samp=n_samp)
         samples = poisson(bkg,n_samp).astype('float64')-bkg
-    return samples#,conf,exp(ll)
+    return samples
 
 def cumtrapz(x,y,norm=True):
     '''
@@ -314,10 +329,10 @@ def cumtrapz(x,y,norm=True):
     Returns:
         :cumint (*ndarray*): cumulative integral at each value of x
     '''
+    x = asarray(x,dtype=float)
+    y = asarray(y,dtype=float)
     # trapezoid integral for non-uniform spacing in x
-    cumint = array(list(map(lambda i: \
-                            0.5*sum((y[:i]+y[1:i+1])*diff(x[:i+1])),\
-                            range(len(x)))))
+    cumint = concatenate([[0.],cumsum(0.5*(y[:-1]+y[1:])*diff(x))])
     # normalize
     if norm:
         cumint/=cumint[-1]
@@ -345,8 +360,6 @@ def invtrans_interp(x,ll,n_samp=int(100000)):
     Returns:
         :samples (*ndarray*): samples of log likelihood
     '''
-    # set seed
-    #seed(123)
     # use cumulative trapezoid rule to calculate CDF
     cdf = cumtrapz(x,exp(ll),norm=True)
     # sample some uniform variates
@@ -354,7 +367,7 @@ def invtrans_interp(x,ll,n_samp=int(100000)):
     # interpolate to get deviates
     return interp(uvar,cdf,x)
 
-def feldman_cousins(gross,bkg,p_conf,delta_mu=0.01):
+def feldman_cousins(gross,bkg,p_conf,delta_mu=0.01,max_block=2**22):
     '''
      Name:
         feldman_cousins
@@ -365,7 +378,7 @@ def feldman_cousins(gross,bkg,p_conf,delta_mu=0.01):
         ApJ 825, 144, and Makan et al 2020, in C.
 
     Arguments:
-        :gross (*float*): measured gross counts
+        :gross (*float*): measured gross counts (floored to an integer)
         :bkg (*float*): measured/model background counts
         :p_conf (*float*, *list*, or *np.ndarray*): probability confidence
                                 interval(s) to evaluate mu
@@ -376,6 +389,8 @@ def feldman_cousins(gross,bkg,p_conf,delta_mu=0.01):
                                 computation time. Lower limit of 1e-4 and upper
                                 limit of sqrt(gross) are imposed for speed and
                                 sufficient sampling. Default is delta_mu = 0.01
+        :max_block (*int*): max number of array elements processed at once;
+                                bounds memory use (~8 bytes x 6 arrays each).
 
     Returns:
         :conf_lower (*np.ndarray*): 1xN array of lower confidence intervals where
@@ -383,62 +398,74 @@ def feldman_cousins(gross,bkg,p_conf,delta_mu=0.01):
         :conf_upper (*np.ndarray*): 1xN array of upper confidence intervals where
                                 N is the number of provided confidence values
     '''
+    # conservative: integer counts only
+    gross = gross//1
     # source is gross - background counts
     src = gross - bkg
     # pseudo error is Poissonian sqrt(gross) counts
     sq_gross = sqrt(gross)
     # check on delta_mu
-    if delta_mu < 1e-4 or delta_mu > sq_gross:
-        print(f"Provided delta_mu={delta_mu} is out of bounds.\n"+
-             "Reverting to default delta_mu=0.01.")
+    if delta_mu < 1e-4 or delta_mu > max(sq_gross,1.):
+        warnings.warn(f"Provided delta_mu={delta_mu} is out of bounds. "
+                      "Reverting to default delta_mu=0.01.")
         delta_mu = 0.01
     # check on p_conf data type
-    if not hasattr(p_conf,'__len__'):
-        p_conf = [p_conf]
+    p_conf = atleast_1d(asarray(p_conf,dtype=float))
+    n_p = len(p_conf)
     # mu values to consider range over (gross-bkg) +/- 5*sqrt(gross)
     # for increments of delta_mu in mu, imposing mu > 0
     mu_init = max([src-5*sq_gross,0])//1.
-    mu_init = arange(mu_init,src+5*sq_gross+delta_mu,delta_mu)
     # fix round-off errors ("mu" in C script)
-    mu = array([round(mui,6) for mui in mu_init])
+    mu = npround(arange(mu_init,src+5*sq_gross+delta_mu,delta_mu),6)
     # number of mu values ("n" in C script)
     n_mu = len(mu)
     # counts to consider for each mu ("m" in C script)
     n_counts = int(3*gross+101)
     # values of n ("must_test" in C script)
-    n_vals = arange(0,n_counts,1.)//1.
+    n_vals = arange(0,n_counts,1.)
     # max(n-bkg,0) ("mubest" in C script)
-    mu_b = array([n-bkg if n-bkg > 0 else 0 for n in n_vals])
+    mu_b = maximum(n_vals-bkg,0.)
+    # log n!, and log probability of test mu (mu_b) given n -- same for all mu
+    lnfact = gammaln(n_vals+1)
+    ln_test = xlogy(n_vals,mu_b+bkg)-(mu_b+bkg)-lnfact
+    prob_test = exp(ln_test)
     # mu confidence values for each simulated source mu
-    mu_min = zeros((n_mu,len(p_conf)))+2**52
-    mu_max = zeros((n_mu,len(p_conf)))
-    # for all mu values
-    for i in range(n_mu):
+    mu_min = zeros((n_mu,n_p))+2**52
+    mu_max = zeros((n_mu,n_p))
+    # process blocks of mu values at once to vectorize while bounding memory
+    step = max(1,int(max_block//n_counts))
+    for i0 in range(0,n_mu,step):
+        lam = mu[i0:i0+step,None]+bkg
+        rows = arange(lam.shape[0])
         # Poisson log likelihood to prevent float overflow
-        lnfact = gammaln(n_vals+1)
+        ln_prob = xlogy(n_vals,lam)-lam-lnfact
         # probability for assumed mu given n counts
-        prob = exp(n_vals*log(mu[i]+bkg)-(mu[i]+bkg)-lnfact)
-        # probability for test mu (mu_b or "mubest" in C) given n counts
-        prob_test = exp(n_vals*log(mu_b+bkg)-(mu_b+bkg)-lnfact)
-        # ratio of mu probabilities given n_vals
-        # to test counts mu_b probabilities given n_vals
-        ratio = prob/prob_test
+        prob = exp(ln_prob)
+        # ratio of mu probabilities given n_vals to test probabilities;
+        # fall back on log space wherever the test probability underflows
+        with warnings.catch_warnings():
+            warnings.simplefilter('ignore',RuntimeWarning)
+            ratio = where(prob_test>0,prob/prob_test,exp(ln_prob-ln_test))
         # sort indices from largest to smallest probability ratio
-        inds = argsort(ratio)[::-1]
+        inds = argsort(ratio,axis=1)[:,::-1]
         # cumulative sum of probabilities along sorted ratio
-        cprob = cumsum(prob[inds])
+        cprob = cumsum(take_along_axis(prob,inds,axis=1),axis=1)
+        # running max/min of n over the accepted set as it grows
+        n_sorted = n_vals[inds]
+        run_max = maximum.accumulate(n_sorted,axis=1)
+        run_min = minimum.accumulate(n_sorted,axis=1)
         # get confidences for each prescribed confidence interval
         for j,p_max in enumerate(p_conf):
-            # index where sum probabilities ~ confidence interval probability
-            l = len(where(cprob<p_max)[0])+1
+            # last index where sum probabilities ~ confidence interval probability
+            l = minimum((cprob<p_max).sum(axis=1),n_counts-1)
             # max and min mu vals are max and min n vals within interval
-            mu_max[i,j] = max(n_vals[inds[:l]])
-            mu_min[i,j] = min(n_vals[inds[:l]])
+            mu_max[i0:i0+step,j] = run_max[rows,l]
+            mu_min[i0:i0+step,j] = run_min[rows,l]
     # confidence interval arrays ("errordown" and "errorup" in C code)
-    conf_lower = zeros(len(p_conf))
-    conf_upper = zeros(len(p_conf))+2**52
+    conf_lower = zeros(n_p)
+    conf_upper = zeros(n_p)+2**52
     # get confidences for each prescribed confidence interval
-    for j,p_max in enumerate(p_conf):
+    for j in range(n_p):
         # check max mu values to get lower confidence intervals
         # where max mu corresponds to gross counts
         min_inds = where(abs(mu_max[:,j]-gross) < delta_mu)[0]
