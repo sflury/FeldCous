@@ -8,7 +8,9 @@ Feldman & Cousins (1998) treatment of
 very faint sources in counting experiments with estiamtes
 of the background signal (like CCDs!). Script also includes
 treatments for non-detections (calculating upper limits)
-and sufficiently bright sources (i.e., Skellam variates).
+and sufficiently bright sources (gross - background > 256, i.e.,
+Skellam variates). Non-integer gross counts are floored for a
+conservative estimate.
 
 Sampling of source probability distribution is done by
 "empirically" calculating the source cumulative distribution
@@ -29,13 +31,13 @@ from FeldCous import *
 grs = 16 # gross counts -- 16 for simple sig = sqrt(16) = 4
 bkg = 9  # background counts -- 9 for simple sig = sqrt(9) = 3
 pdet = calc_det_prob(grs,bkg) # get detection probability
-print(f'P(>N|B) = {pdet[0]:.3e}, {pdet[1]:.3f} sigma detection')
+print(f'P(>=N|B) = {pdet[0]:.3e}, {pdet[1]:.3f} sigma detection')
 src,src_lo,src_up = calc_source(grs,bkg) # get 1-sigma confidence intervals
 print(f'source counts: {src:0.3f}+{src_up:.3f}-{src_lo:.3f}')
 ```
 which prints the following to the command line
 ```
-P(>N|B) = 1.111e-02, 2.287 sigma detection
+P(>=N|B) = 2.204e-02, 2.013 sigma detection
 source counts: 7.000+4.790-3.660
 ```
 
